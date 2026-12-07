@@ -1,54 +1,22 @@
 # Storage Manager
 
-A fast, native Windows storage manager with a simple GUI (Rust + egui).
-Search files instantly, see the largest files on any drive, and delete them to
-the Recycle Bin.
+Storage Manager is a native Windows app built with Rust and egui. It indexes drives so you can find files, see what takes up space, and move selected items to the Recycle Bin.
 
-## Features
+- **Search** matches file and folder names, with prefix matches ranked first.
+- **Largest files** shows the biggest indexed files on the selected drive. Grouping in Search and Largest files summarizes the displayed results.
+- **Largest folders** totals all indexed files beneath each immediate subfolder. Open a folder to drill down or use the extension, minimum size, and modified-date filters. A modified-date value of 0 includes all dates.
+- **Indexing** shows cached results while refreshing in the background. The active view updates as files change. **Rescan** and **Cancel scan** control the drive scan.
+- **Recycle Bin** previews selected items and identifies whole folders. The app checks paths again before acting and reports the result for each item. Indexed sizes are estimates of the data moved.
+- **Reveal** shows a file or folder in File Explorer.
 
-- **Drive picker** — switch between any mounted drive (`C:`, `D:`, …).
-- **Background index** — a parallel walk builds an in-memory index, cached to
-  disk so restarts are instant. A filesystem watcher keeps it fresh as files
-  change; **Rescan** forces a full refresh.
-- **Search-as-you-type** — case-insensitive, debounced, prefix matches first.
-- **Largest files** — the biggest files on the selected drive, descending.
-- **Group by folder** — collapse results into groups that share a path prefix
-  (adjustable folder depth), sorted by total size. One checkbox selects the
-  whole group for **mass delete**.
-- **Safe delete** — multi-select, confirmation dialog with reclaimable size,
-  sends items to the Windows Recycle Bin (recoverable).
-- **Reveal in Explorer** — jump to any file in its folder.
+## Build and run
 
-## Build & run
+Use the Rust MSVC toolchain on Windows.
 
-Requires the Rust toolchain (MSVC target). From this directory:
+~~~powershell
+cargo build --release --locked
+cargo run --release --locked
+cargo test --locked
+~~~
 
-```sh
-cargo build --release       # produces target/release/storage_manager.exe
-cargo run --release         # build and launch
-cargo test                  # run the unit tests
-```
-
-The release `.exe` is self-contained — double-click it or copy it anywhere.
-
-## How it works
-
-| Module        | Responsibility                                               |
-|---------------|-------------------------------------------------------------|
-| `main.rs`     | eframe bootstrap / window setup                             |
-| `app.rs`      | egui UI: drive picker, search, largest view, delete dialog |
-| `engine.rs`   | background thread; owns the index, handles commands/events |
-| `scanner.rs`  | parallel filesystem walk (`jwalk`)                         |
-| `watcher.rs`  | incremental updates via `notify` (ReadDirectoryChangesW)   |
-| `search.rs`   | search ranking + largest-files queries (`rayon`)           |
-| `group.rs`    | group files by shared path prefix for bulk selection       |
-| `index.rs`    | `FileEntry`, in-memory index, bincode disk cache           |
-| `ops.rs`      | delete-to-Recycle-Bin (`trash`), reveal-in-Explorer        |
-| `drives.rs`   | enumerate drive letters                                    |
-| `format.rs`   | human-readable sizes                                       |
-
-The UI thread only renders; all scanning/searching happens on the engine thread
-and communicates over channels, so the window never blocks.
-
-The on-disk index cache lives at
-`%LOCALAPPDATA%\storage_manager\index_<drive>.bin`.
+The release app is at target/release/storage_manager.exe. The index cache is stored per drive at %LOCALAPPDATA%\storage_manager. Files Windows does not let the app read may be missing from the index. Scanning does not follow links or junctions.

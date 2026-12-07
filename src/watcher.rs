@@ -1,25 +1,45 @@
-//! Filesystem change watching. Forwards change notifications to the engine as
-//! `Command::FsEvents` so the index can be updated incrementally.
+//! Filesystem notifications for the active drive.
 
-use crate::engine::Command;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use crate::engine::{Command, Drive, PathChange};
+use notify::event::{ModifyKind, RenameMode};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 
-/// Start watching `root` recursively. The returned watcher must be kept alive;
-/// dropping it stops watching. Returns `None` if a watcher can't be created.
-pub fn watch(root: &str, cmd_tx: Sender<Command>) -> Option<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res {
-            if !event.paths.is_empty() {
-                let _ = cmd_tx.send(Command::FsEvents(event.paths));
+pub fn watch(drive: Drive, tx: Sender<Command>) -> notify::Result<RecommendedWatcher> {
+    let root = drive.root.clone();
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let event = match result {
+            Ok(event) if !event.need_rescan() => event,
+            _ => {
+                let _ = tx.send(Command::WatchGap(drive.clone()));
+                return;
             }
+        };
+        let changes = match event.kind {
+            EventKind::Access(_) => return,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
+                vec![
+                    (event.paths[0].clone(), PathChange::Removed),
+                    (event.paths[1].clone(), PathChange::Added),
+                ]
+            }
+            kind => {
+                let change = match kind {
+                    EventKind::Remove(_)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => PathChange::Removed,
+                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) => {
+                        PathChange::Added
+                    }
+                    _ => PathChange::Changed,
+                };
+                event.paths.into_iter().map(|path| (path, change)).collect()
+            }
+        };
+        if !changes.is_empty() {
+            let _ = tx.send(Command::FsEvents(drive.clone(), changes));
         }
-    })
-    .ok()?;
-
-    watcher
-        .watch(Path::new(root), RecursiveMode::Recursive)
-        .ok()?;
-    Some(watcher)
+    })?;
+    watcher.watch(Path::new(&root), RecursiveMode::Recursive)?;
+    Ok(watcher)
 }

@@ -19,7 +19,9 @@ pub fn group_by_prefix(entries: &[FileEntry], depth: usize) -> Vec<Group> {
     let mut map: HashMap<PathBuf, Vec<FileEntry>> = HashMap::new();
     for entry in entries {
         let parent = entry.path.parent().unwrap_or(&entry.path);
-        map.entry(prefix(parent, depth)).or_default().push(entry.clone());
+        map.entry(prefix(parent, depth))
+            .or_default()
+            .push(entry.clone());
     }
 
     let mut groups: Vec<Group> = map
@@ -92,10 +94,7 @@ mod tests {
 
     #[test]
     fn shallower_depth_merges_more() {
-        let entries = vec![
-            fe(r"C:\Games\A\x.pak", 10),
-            fe(r"C:\Games\B\y.pak", 20),
-        ];
+        let entries = vec![fe(r"C:\Games\A\x.pak", 10), fe(r"C:\Games\B\y.pak", 20)];
         // depth 1 -> both collapse under C:\Games
         let groups = group_by_prefix(&entries, 1);
         assert_eq!(groups.len(), 1);

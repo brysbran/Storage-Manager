@@ -1,463 +1,774 @@
-//! egui front-end: drive picker, search, largest-files view, and delete flow.
+//! Drive views, query controls, file selection, and Recycle Bin dialogs.
 
-use crate::engine::{self, Command, EngineHandle, Event};
+use crate::drives;
+use crate::engine::{self, Command, Drive, EngineHandle, Event, EventKind, Query, Rows};
 use crate::format::human_size;
 use crate::group::{self, Group};
 use crate::index::FileEntry;
-use crate::{drives, ops};
+use crate::ops::{self, DeleteItem, DeleteOutcome};
+use crate::search::{FolderFilters, FolderListing};
 use eframe::egui;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
-const LARGEST_LIMIT: usize = 1000;
-const TOAST_TTL: Duration = Duration::from_secs(5);
+const DEBOUNCE: Duration = Duration::from_millis(150);
+const PAGE_SIZE: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Search,
     Largest,
+    Folders,
 }
 
 pub struct App {
     engine: EngineHandle,
     drives: Vec<String>,
-    selected_drive: String,
+    drive: Drive,
     view: View,
 
-    // Index status
     scanning: bool,
     scan_count: usize,
-    total_indexed: usize,
-    built_at: u64,
-    status: String,
+    indexed: Option<usize>,
+    cached: bool,
+    verified: bool,
+    skipped: usize,
+    scan_message: Option<String>,
+    notice: Option<String>,
 
-    // Search state
     query: String,
-    last_sent_query: String,
-    last_edit: Option<Instant>,
-    search_generation: u64,
-    search_results: Vec<FileEntry>,
+    query_at: Option<Instant>,
+    request: u64,
+    loading: bool,
+    refresh_pending: bool,
+    files: Vec<FileEntry>,
 
-    // Largest-files state
-    largest_results: Vec<FileEntry>,
-    largest_loaded: bool,
+    folder: PathBuf,
+    filters: FolderFilters,
+    folder_limit: usize,
+    folder_listing: Option<FolderListing>,
 
-    // Selection (path -> entry) so totals/labels work across both views.
     selected: BTreeMap<PathBuf, FileEntry>,
-
-    // Group-by-folder state
     group_by_folder: bool,
     group_depth: usize,
-    cached_groups: Vec<Group>,
+    groups: Vec<Group>,
     expanded: HashSet<PathBuf>,
-    group_dirty: bool,
 
-    // Pending delete confirmation.
-    confirm_delete: Option<Vec<FileEntry>>,
-
-    toast: Option<(String, Instant)>,
+    preview_pending: bool,
+    delete_plan: Option<Vec<DeleteItem>>,
+    deleting: bool,
+    last_delete: Vec<DeleteOutcome>,
+    show_report: bool,
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let engine = engine::spawn();
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let engine = engine::spawn(move || ctx.request_repaint());
         let drives = drives::list_drives();
-        let selected_drive = drives::default_drive(&drives).unwrap_or_default();
-
-        if !selected_drive.is_empty() {
-            let _ = engine.tx.send(Command::SetDrive(selected_drive.clone()));
+        let root = drives::default_drive(&drives).unwrap_or_default();
+        let drive = Drive {
+            root: root.clone(),
+            generation: 0,
+        };
+        if !root.is_empty() {
+            let _ = engine.tx.send(Command::SetDrive(drive.clone()));
         }
-
         Self {
             engine,
             drives,
-            selected_drive,
+            drive,
             view: View::Largest,
-            scanning: false,
+            scanning: !root.is_empty(),
             scan_count: 0,
-            total_indexed: 0,
-            built_at: 0,
-            status: "Loading…".to_owned(),
+            indexed: None,
+            cached: false,
+            verified: false,
+            skipped: 0,
+            scan_message: None,
+            notice: None,
             query: String::new(),
-            last_sent_query: String::new(),
-            last_edit: None,
-            search_generation: 0,
-            search_results: Vec::new(),
-            largest_results: Vec::new(),
-            largest_loaded: false,
+            query_at: None,
+            request: 0,
+            loading: false,
+            refresh_pending: false,
+            files: Vec::new(),
+            folder: PathBuf::from(root),
+            filters: FolderFilters::default(),
+            folder_limit: PAGE_SIZE,
+            folder_listing: None,
             selected: BTreeMap::new(),
             group_by_folder: false,
             group_depth: 3,
-            cached_groups: Vec::new(),
+            groups: Vec::new(),
             expanded: HashSet::new(),
-            group_dirty: false,
-            confirm_delete: None,
-            toast: None,
+            preview_pending: false,
+            delete_plan: None,
+            deleting: false,
+            last_delete: Vec::new(),
+            show_report: false,
         }
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
-    }
-
-    fn switch_drive(&mut self, drive: String) {
-        if drive == self.selected_drive {
+    fn switch_drive(&mut self, root: String) {
+        if root == self.drive.root {
             return;
         }
-        self.selected_drive = drive.clone();
-        self.engine.cancel.store(true, Ordering::Relaxed);
-        self.search_results.clear();
-        self.largest_results.clear();
-        self.largest_loaded = false;
+        self.drive = Drive {
+            root: root.clone(),
+            generation: self.drive.generation + 1,
+        };
+        self.folder = PathBuf::from(root);
+        self.folder_limit = PAGE_SIZE;
+        self.scanning = true;
+        self.scan_count = 0;
+        self.indexed = None;
+        self.cached = false;
+        self.verified = false;
+        self.skipped = 0;
+        self.scan_message = None;
+        self.notice = None;
         self.selected.clear();
-        self.status = "Loading…".to_owned();
-        let _ = self.engine.tx.send(Command::SetDrive(drive));
+        self.expanded.clear();
+        self.clear_results();
+        let _ = self.engine.tx.send(Command::SetDrive(self.drive.clone()));
     }
 
-    fn rescan(&mut self) {
-        self.engine.cancel.store(true, Ordering::Relaxed);
-        self.largest_loaded = false;
-        let _ = self
+    fn clear_results(&mut self) {
+        self.request += 1;
+        self.query_at = None;
+        self.loading = false;
+        self.refresh_pending = false;
+        self.files.clear();
+        self.groups.clear();
+        self.folder_listing = None;
+    }
+
+    fn request_results(&mut self) {
+        self.query_at = None;
+        self.refresh_pending = false;
+        if self.indexed.is_none() || (self.view == View::Search && self.query.trim().is_empty()) {
+            self.loading = false;
+            return;
+        }
+        let (query, limit) = match self.view {
+            View::Search => (Query::Search(self.query.clone()), PAGE_SIZE),
+            View::Largest => (Query::Largest, PAGE_SIZE),
+            View::Folders => (
+                Query::Folders {
+                    path: self.folder.clone(),
+                    filters: self.filters.clone(),
+                },
+                self.folder_limit,
+            ),
+        };
+        self.request += 1;
+        self.loading = self
             .engine
             .tx
-            .send(Command::Rescan(self.selected_drive.clone()));
+            .send(Command::Query(
+                self.drive.clone(),
+                self.request,
+                query,
+                limit,
+            ))
+            .is_ok();
     }
 
-    fn request_largest(&mut self) {
-        let _ = self.engine.tx.send(Command::Largest {
-            limit: LARGEST_LIMIT,
-        });
+    fn edit_query(&mut self) {
+        self.clear_results();
+        if self.view != View::Search || !self.query.trim().is_empty() {
+            self.query_at = Some(Instant::now() + DEBOUNCE);
+            self.loading = self.indexed.is_some();
+        }
     }
 
-    fn handle_event(&mut self, evt: Event) {
-        match evt {
-            Event::ScanStarted => {
+    fn update_groups(&mut self) {
+        self.groups = if self.group_by_folder {
+            group::group_by_prefix(&self.files, self.group_depth)
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn open_folder(&mut self, folder: PathBuf) {
+        self.folder = folder;
+        self.folder_limit = PAGE_SIZE;
+        self.clear_results();
+        self.request_results();
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        if event.drive != self.drive {
+            return;
+        }
+        match event.kind {
+            EventKind::ScanStarted => {
                 self.scanning = true;
                 self.scan_count = 0;
-                self.status = "Scanning…".to_owned();
+                self.scan_message = None;
             }
-            Event::ScanProgress { count } => {
-                self.scan_count = count;
-            }
-            Event::ScanDone {
-                total,
-                built_at,
-                from_cache,
-            } => {
+            EventKind::ScanProgress(count) => self.scan_count = count,
+            EventKind::ScanStopped(error) => {
                 self.scanning = false;
-                self.total_indexed = total;
-                self.built_at = built_at;
-                self.status = if from_cache {
-                    format!("{total} files (cached)")
-                } else {
-                    format!("{total} files indexed")
-                };
-                self.request_largest();
-                if !self.query.trim().is_empty() {
-                    self.send_search();
-                }
+                self.scan_message = Some(error.unwrap_or_else(|| "Scan cancelled".to_owned()));
             }
-            Event::SearchResults {
-                generation,
-                results,
+            EventKind::IndexChanged {
+                total,
+                cached,
+                verified,
+                skipped,
+                scan_finished,
             } => {
-                if generation == self.search_generation {
-                    self.search_results = results;
-                    self.group_dirty = true;
+                self.indexed = Some(total);
+                self.cached = cached;
+                self.verified = verified;
+                self.skipped = skipped;
+                if scan_finished {
+                    self.scanning = false;
+                    self.scan_message = None;
+                }
+                if self.query_at.is_none() {
+                    if self.loading {
+                        self.refresh_pending = true;
+                    } else {
+                        self.request_results();
+                    }
                 }
             }
-            Event::LargestResults { results } => {
-                self.largest_results = results;
-                self.largest_loaded = true;
-                self.group_dirty = true;
-            }
-            Event::Deleted { paths, freed } => {
-                let gone: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-                self.search_results.retain(|e| !gone.contains(&e.path));
-                self.largest_results.retain(|e| !gone.contains(&e.path));
-                for p in &paths {
-                    self.selected.remove(p);
+            EventKind::Results { request, rows } if request == self.request => {
+                self.loading = false;
+                match rows {
+                    Rows::Files(files) => {
+                        self.files = files;
+                        self.update_groups();
+                    }
+                    Rows::Folders(listing) => self.folder_listing = Some(listing),
                 }
-                self.total_indexed = self.total_indexed.saturating_sub(paths.len());
-                self.group_dirty = true;
-                self.set_toast(format!(
-                    "Sent {} item(s) to Recycle Bin · freed {}",
-                    paths.len(),
-                    human_size(freed)
-                ));
-            }
-            Event::IndexUpdated { total } => {
-                self.total_indexed = total;
-                if !self.scanning {
-                    self.status = format!("{total} files indexed");
+                if self.refresh_pending {
+                    self.request_results();
                 }
             }
-            Event::Error(e) => {
-                self.set_toast(e);
+            EventKind::Results { .. } => {}
+            EventKind::DeletePreview(items) => {
+                self.preview_pending = false;
+                if items.is_empty() {
+                    self.notice = Some(
+                        "Finish scanning this drive before moving items to the Recycle Bin.".into(),
+                    );
+                } else {
+                    self.delete_plan = Some(items);
+                }
             }
-        }
-    }
-
-    fn send_search(&mut self) {
-        self.search_generation += 1;
-        self.last_sent_query = self.query.clone();
-        let _ = self.engine.tx.send(Command::Search {
-            query: self.query.clone(),
-            generation: self.search_generation,
-        });
-    }
-
-    /// Debounced search-as-you-type. Returns a repaint hint deadline if waiting.
-    fn poll_search(&mut self, ctx: &egui::Context) {
-        if self.query == self.last_sent_query {
-            return;
-        }
-        if self.query.trim().is_empty() {
-            self.search_results.clear();
-            self.last_sent_query = self.query.clone();
-            return;
-        }
-        match self.last_edit {
-            Some(t) if t.elapsed() >= SEARCH_DEBOUNCE => self.send_search(),
-            _ => ctx.request_repaint_after(SEARCH_DEBOUNCE),
+            EventKind::Deleted(outcomes) => {
+                self.deleting = false;
+                let moved: HashSet<_> = outcomes
+                    .iter()
+                    .filter(|outcome| outcome.result.is_ok())
+                    .map(|outcome| outcome.path.as_path())
+                    .collect();
+                let remains = |path: &Path| !path.ancestors().any(|parent| moved.contains(parent));
+                self.selected.retain(|path, _| remains(path));
+                self.files.retain(|entry| remains(&entry.path));
+                if let Some(listing) = &mut self.folder_listing {
+                    listing.files.retain(|entry| remains(&entry.path));
+                    listing.folders.retain(|entry| remains(&entry.path));
+                }
+                self.update_groups();
+                self.last_delete = outcomes;
+                self.show_report = true;
+                self.request_results();
+            }
+            EventKind::Notice(message) => self.notice = Some(message),
         }
     }
 
     fn selected_total(&self) -> u64 {
-        self.selected.values().map(|e| e.size).sum()
+        self.selected.values().map(|item| item.size).sum()
+    }
+
+    fn controls_enabled(&self) -> bool {
+        !self.preview_pending && self.delete_plan.is_none() && !self.deleting && !self.show_report
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(evt) = self.engine.rx.try_recv() {
-            self.handle_event(evt);
+        while let Ok(event) = self.engine.rx.try_recv() {
+            self.handle_event(event);
         }
-        self.poll_search(ctx);
-        if self.scanning {
-            ctx.request_repaint();
+        if self.deleting && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if let Some((_, t)) = &self.toast {
-            if t.elapsed() > TOAST_TTL {
-                self.toast = None;
+        if let Some(due) = self.query_at {
+            let wait = due.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                self.request_results();
+            } else {
+                ctx.request_repaint_after(wait);
             }
         }
 
-        self.top_bar(ctx);
+        self.toolbar(ctx);
         self.status_bar(ctx);
         self.central(ctx);
         self.confirm_window(ctx);
+        self.delete_report(ctx);
     }
 }
 
 impl App {
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(4.0);
-            let mut new_drive: Option<String> = None;
-            let mut do_rescan = false;
-
-            ui.horizontal(|ui| {
-                ui.label("Drive:");
-                egui::ComboBox::from_id_source("drive")
-                    .selected_text(self.selected_drive.clone())
-                    .show_ui(ui, |ui| {
-                        for d in &self.drives {
-                            if ui.selectable_label(*d == self.selected_drive, d).clicked() {
-                                new_drive = Some(d.clone());
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.add_enabled_ui(self.controls_enabled(), |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Drive");
+                    let mut root = self.drive.root.clone();
+                    egui::ComboBox::from_id_source("drive")
+                        .selected_text(&root)
+                        .show_ui(ui, |ui| {
+                            for drive in &self.drives {
+                                ui.selectable_value(&mut root, drive.clone(), drive);
                             }
+                        });
+                    self.switch_drive(root);
+
+                    if self.scanning {
+                        if ui.button("Cancel scan").clicked() {
+                            let _ = self.engine.tx.send(Command::CancelScan(self.drive.clone()));
                         }
-                    });
-
-                if ui.button("⟳ Rescan").clicked() {
-                    do_rescan = true;
-                }
-
-                ui.separator();
-                let prev_view = self.view;
-                ui.selectable_value(&mut self.view, View::Search, "🔍 Search");
-                ui.selectable_value(&mut self.view, View::Largest, "📊 Largest files");
-                if self.view != prev_view {
-                    self.group_dirty = true;
-                }
-
-                ui.separator();
-                if ui
-                    .toggle_value(&mut self.group_by_folder, "🗂 Group by folder")
-                    .changed()
-                {
-                    self.group_dirty = true;
-                }
-                if self.group_by_folder {
-                    ui.label("depth:");
-                    if ui
-                        .add(egui::DragValue::new(&mut self.group_depth).range(1..=8))
-                        .changed()
-                    {
-                        self.group_dirty = true;
-                        self.expanded.clear();
+                        ui.spinner();
+                        ui.label(format!("Scanning · {} entries", self.scan_count));
+                    } else {
+                        if ui
+                            .add_enabled(!self.drive.root.is_empty(), egui::Button::new("Rescan"))
+                            .clicked()
+                        {
+                            let _ = self.engine.tx.send(Command::Rescan(self.drive.clone()));
+                        }
+                        if let Some(message) = &self.scan_message {
+                            ui.label(message);
+                        } else if let Some(total) = self.indexed {
+                            ui.label(format!("{total} entries"));
+                        }
                     }
-                }
-
-                ui.separator();
-                if self.scanning {
-                    ui.spinner();
-                    ui.label(format!("Scanning… {} files", self.scan_count));
-                } else {
-                    ui.label(&self.status);
-                }
-            });
-
-            if self.view == View::Search {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label("🔍");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("type a file name…")
-                            .desired_width(420.0),
-                    );
-                    if resp.changed() {
-                        self.last_edit = Some(Instant::now());
+                    if self.cached {
+                        ui.weak("Showing cached results");
+                    }
+                    if self.skipped > 0 {
+                        ui.weak(format!("{} inaccessible entries or folders", self.skipped));
                     }
                 });
-            }
-            ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let previous = self.view;
+                    ui.selectable_value(&mut self.view, View::Search, "Search");
+                    ui.selectable_value(&mut self.view, View::Largest, "Largest files");
+                    ui.selectable_value(&mut self.view, View::Folders, "Largest folders");
+                    if previous != self.view {
+                        self.clear_results();
+                        self.expanded.clear();
+                        self.request_results();
+                    }
+                    if self.view != View::Folders {
+                        ui.separator();
+                        if ui
+                            .toggle_value(&mut self.group_by_folder, "Group results by folder")
+                            .changed()
+                        {
+                            self.update_groups();
+                        }
+                        if self.group_by_folder {
+                            ui.label("Depth");
+                            if ui
+                                .add(egui::DragValue::new(&mut self.group_depth).range(1..=8))
+                                .changed()
+                            {
+                                self.expanded.clear();
+                                self.update_groups();
+                            }
+                        }
+                    }
+                });
+                match self.view {
+                    View::Search => {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .hint_text("Search file and folder names")
+                                    .desired_width(420.0),
+                            )
+                            .changed()
+                        {
+                            self.edit_query();
+                        }
+                    }
+                    View::Folders => self.folder_controls(ui),
+                    View::Largest => {}
+                }
+                ui.add_space(4.0);
+            });
+        });
+    }
 
-            if let Some(d) = new_drive {
-                self.switch_drive(d);
+    fn folder_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(parent) = self
+                .folder
+                .parent()
+                .filter(|parent| parent.starts_with(&self.drive.root))
+                .map(Path::to_owned)
+            {
+                if ui.button("Up one level").clicked() {
+                    self.open_folder(parent);
+                }
             }
-            if do_rescan {
-                self.rescan();
+            if self.folder != Path::new(&self.drive.root) && ui.button("Drive root").clicked() {
+                self.open_folder(PathBuf::from(&self.drive.root));
+            }
+            ui.label(self.folder.to_string_lossy());
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Extensions");
+            let extensions = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.filters.extensions)
+                        .hint_text("e.g. mp4, zip")
+                        .desired_width(120.0),
+                )
+                .changed();
+            ui.label("Minimum size");
+            let size = ui
+                .add(
+                    egui::DragValue::new(&mut self.filters.min_mib)
+                        .range(0..=u64::MAX / (1024 * 1024))
+                        .suffix(" MiB"),
+                )
+                .changed();
+            ui.label("Modified in last");
+            let date = ui
+                .add(
+                    egui::DragValue::new(&mut self.filters.modified_within_days)
+                        .range(0..=36500)
+                        .suffix(" days"),
+                )
+                .on_hover_text("0 includes all dates")
+                .changed();
+            if extensions || size || date {
+                self.folder_limit = PAGE_SIZE;
+                self.edit_query();
             }
         });
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let count = self.selected.len();
-                ui.label(format!(
-                    "{count} selected · {}",
-                    human_size(self.selected_total())
-                ));
-                if count > 0 {
-                    if ui.button("🗑 Delete selected").clicked() {
-                        self.confirm_delete = Some(self.selected.values().cloned().collect());
+            ui.add_enabled_ui(self.controls_enabled(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let count = self.selected.len();
+                    if count == 0 {
+                        ui.label("0 selected");
+                    } else {
+                        let amount = human_size(self.selected_total());
+                        let detail = if self.selected.values().any(|entry| entry.is_dir) {
+                            format!("{count} selected · {amount} in individually selected files")
+                        } else {
+                            format!("{count} selected · {amount}")
+                        };
+                        ui.label(detail);
+                        if ui
+                            .add_enabled(self.verified, egui::Button::new("Review for Recycle Bin"))
+                            .on_disabled_hover_text("Complete a drive scan to verify these paths.")
+                            .clicked()
+                        {
+                            self.preview_pending = self
+                                .engine
+                                .tx
+                                .send(Command::PreviewDelete(
+                                    self.drive.clone(),
+                                    self.selected.values().cloned().collect(),
+                                ))
+                                .is_ok();
+                        }
+                        if ui.button("Clear selection").clicked() {
+                            self.selected.clear();
+                        }
                     }
-                    if ui.button("Clear").clicked() {
-                        self.selected.clear();
+                    if !self.last_delete.is_empty() && ui.button("Last delete").clicked() {
+                        self.show_report = true;
                     }
-                }
-                if let Some((msg, _)) = &self.toast {
-                    ui.separator();
-                    ui.colored_label(ui.visuals().warn_fg_color, msg);
-                }
+                });
             });
-            ui.add_space(2.0);
+            if self.preview_pending {
+                ui.label("Checking selected items…");
+            }
+            if self.deleting {
+                ui.label("Sending items to the Recycle Bin…");
+            }
+            if let Some(notice) = &self.notice {
+                ui.colored_label(ui.visuals().warn_fg_color, notice);
+            }
         });
     }
 
     fn central(&mut self, ctx: &egui::Context) {
-        // Lazily load the largest view the first time it is shown.
-        if self.view == View::Largest && !self.largest_loaded && !self.scanning {
-            self.request_largest();
-            self.largest_loaded = true;
-        }
-
-        // Recompute folder groups only when the inputs change.
-        if self.group_by_folder && self.group_dirty {
-            let rows: &[FileEntry] = match self.view {
-                View::Search => &self.search_results,
-                View::Largest => &self.largest_results,
-            };
-            self.cached_groups = group::group_by_prefix(rows, self.group_depth);
-            self.group_dirty = false;
-        }
-
         egui::CentralPanel::default().show(ctx, |ui| {
-            let empty = match self.view {
-                View::Search => self.search_results.is_empty(),
-                View::Largest => self.largest_results.is_empty(),
-            };
-            if empty {
-                let hint = match self.view {
-                    View::Search if self.query.trim().is_empty() => {
-                        "Type in the search box above to find files."
-                    }
-                    View::Search => "No matches.",
-                    View::Largest if self.scanning => "Scanning…",
-                    View::Largest => "No files indexed yet.",
-                };
-                ui.centered_and_justified(|ui| {
-                    ui.weak(hint);
-                });
-                return;
-            }
-
-            let reveal = if self.group_by_folder {
-                render_groups(ui, &self.cached_groups, &mut self.selected, &mut self.expanded)
-            } else {
-                let rows: &[FileEntry] = match self.view {
-                    View::Search => &self.search_results,
-                    View::Largest => &self.largest_results,
-                };
-                file_table(ui, rows, &mut self.selected)
-            };
-            if let Some(p) = reveal {
-                ops::reveal_in_explorer(&p);
-            }
+            ui.add_enabled_ui(self.controls_enabled(), |ui| {
+                if self.view == View::Folders && self.folder_listing.is_some() {
+                    self.show_folder_results(ui);
+                } else if self.view != View::Folders && !self.files.is_empty() {
+                    let reveal = if self.group_by_folder {
+                        render_groups(ui, &self.groups, &mut self.selected, &mut self.expanded)
+                    } else {
+                        file_table(ui, &self.files, &mut self.selected)
+                    };
+                    self.reveal(reveal);
+                } else {
+                    let message = match self.view {
+                        View::Search if self.query.trim().is_empty() => {
+                            "Type a file or folder name to search."
+                        }
+                        _ if self.drive.root.is_empty() => "No drives available.",
+                        _ if self.loading => "Loading results…",
+                        _ if self.scanning => "Waiting for the first scan…",
+                        _ if self.indexed.is_none() => "Choose Rescan to build the index.",
+                        View::Search => "No matches.",
+                        View::Folders => "No matching items in this folder.",
+                        View::Largest => "No files indexed yet.",
+                    };
+                    ui.centered_and_justified(|ui| {
+                        ui.weak(message);
+                    });
+                }
+            });
         });
     }
 
-    fn confirm_window(&mut self, ctx: &egui::Context) {
-        let Some(items) = self.confirm_delete.clone() else {
-            return;
-        };
-        let mut close = false;
-        let mut confirm = false;
-
-        egui::Window::new("Confirm delete")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                let total: u64 = items.iter().map(|e| e.size).sum();
-                ui.label(format!("Send {} item(s) to the Recycle Bin?", items.len()));
-                ui.label(format!("This reclaims {}.", human_size(total)));
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for e in &items {
-                            ui.label(e.path.to_string_lossy());
-                        }
-                    });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("🗑 Delete").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-
-        if confirm {
-            let paths: Vec<PathBuf> = items.iter().map(|e| e.path.clone()).collect();
-            let _ = self.engine.tx.send(Command::Delete { paths });
-            self.confirm_delete = None;
-        } else if close {
-            self.confirm_delete = None;
+    fn reveal(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path {
+            if let Err(error) = ops::reveal_in_explorer(&path) {
+                self.notice = Some(format!("Could not open File Explorer: {error}"));
+            }
         }
     }
 }
 
+impl App {
+    fn show_folder_results(&mut self, ui: &mut egui::Ui) {
+        let listing = self
+            .folder_listing
+            .as_ref()
+            .expect("folder results are available");
+        ui.label(format!(
+            "{} across {} indexed files",
+            human_size(listing.bytes),
+            listing.file_count
+        ));
+        if listing.folders.is_empty() && listing.files.is_empty() {
+            ui.weak("No matching items in this folder.");
+            return;
+        }
+
+        let mut open = None;
+        if !listing.folders.is_empty() {
+            use egui_extras::{Column, TableBuilder};
+            let has_files = !listing.files.is_empty();
+            let table_height = if has_files {
+                (ui.available_height() * 0.48).max(64.0)
+            } else {
+                ui.available_height()
+            };
+            ui.push_id("folder_results", |ui| {
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .max_scroll_height(table_height)
+                    .column(Column::remainder().at_least(120.0).clip(true))
+                    .column(Column::initial(110.0))
+                    .column(Column::initial(100.0))
+                    .header(22.0, |mut header| {
+                        header.col(|ui| {
+                            ui.strong("Folder");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Indexed size");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Files");
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(22.0, listing.folders.len(), |mut row| {
+                            let item = &listing.folders[row.index()];
+                            row.col(|ui| {
+                                let name = item
+                                    .path
+                                    .file_name()
+                                    .unwrap_or(item.path.as_os_str())
+                                    .to_string_lossy();
+                                if ui
+                                    .link(name)
+                                    .on_hover_text(item.path.to_string_lossy())
+                                    .clicked()
+                                {
+                                    open = Some(item.path.clone());
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.monospace(human_size(item.bytes));
+                            });
+                            row.col(|ui| {
+                                ui.label(item.file_count.to_string());
+                            });
+                        });
+                    })
+            });
+        }
+        if let Some(path) = open {
+            self.open_folder(path);
+            return;
+        }
+        if !listing.files.is_empty() {
+            ui.separator();
+            let mut show_more = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Files directly in this folder · {} of {}",
+                    listing.files.len(),
+                    listing.direct_file_count
+                ));
+                show_more = listing.files.len() < listing.direct_file_count
+                    && ui.button("Show more").clicked();
+            });
+            let reveal = ui
+                .push_id("folder_files", |ui| {
+                    file_table(ui, &listing.files, &mut self.selected)
+                })
+                .inner;
+            self.reveal(reveal);
+            if show_more {
+                self.folder_limit += PAGE_SIZE;
+                self.request_results();
+            }
+        }
+    }
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(items) = self.delete_plan.as_ref() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Review items for the Recycle Bin")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                let ready = items
+                    .iter()
+                    .filter(|item| item.blocked_reason().is_none())
+                    .count();
+                let estimated: u64 = items
+                    .iter()
+                    .filter(|item| item.blocked_reason().is_none())
+                    .map(|item| item.bytes)
+                    .sum();
+                ui.label(format!(
+                    "{ready} of {} items ready · {} indexed size",
+                    items.len(),
+                    human_size(estimated)
+                ));
+                if items.iter().any(|item| item.entry.is_dir) {
+                    ui.strong("Selected folders include everything inside them.");
+                    ui.weak("Folder counts and sizes are based on entries indexed so far.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for item in items {
+                            ui.label(item.entry.path.to_string_lossy());
+                            if let Some(reason) = item.blocked_reason() {
+                                ui.colored_label(ui.visuals().warn_fg_color, reason);
+                            } else if item.entry.is_dir {
+                                ui.weak(format!(
+                                    "Whole folder · {} indexed items · {}",
+                                    item.descendants,
+                                    human_size(item.bytes)
+                                ));
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    close = ui.button("Cancel").clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    confirm = ui
+                        .add_enabled(ready != 0, egui::Button::new("Send to Recycle Bin"))
+                        .clicked();
+                });
+            });
+        if close {
+            self.delete_plan = None;
+        } else if confirm {
+            if let Some(items) = self.delete_plan.take() {
+                self.deleting = self
+                    .engine
+                    .tx
+                    .send(Command::Delete(self.drive.clone(), items))
+                    .is_ok();
+            }
+        }
+    }
+
+    fn delete_report(&mut self, ctx: &egui::Context) {
+        if !self.show_report {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new("Recycle Bin results")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                let moved = self
+                    .last_delete
+                    .iter()
+                    .filter(|item| item.result.is_ok())
+                    .count();
+                let bytes: u64 = self
+                    .last_delete
+                    .iter()
+                    .filter_map(|item| item.result.as_ref().ok().copied())
+                    .sum();
+                ui.label(format!(
+                    "{moved} moved · {} failed · {} indexed size moved",
+                    self.last_delete.len() - moved,
+                    human_size(bytes)
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for item in &self.last_delete {
+                            ui.label(item.path.to_string_lossy());
+                            match &item.result {
+                                Ok(_) => {
+                                    ui.weak("Moved to Recycle Bin");
+                                }
+                                Err(reason) => {
+                                    ui.colored_label(ui.visuals().warn_fg_color, reason);
+                                }
+                            }
+                        }
+                    });
+                ui.separator();
+                close = ui.button("Done").clicked()
+                    || ui.input(|input| input.key_pressed(egui::Key::Escape));
+            });
+        self.show_report = !close;
+    }
+}
 /// Render a virtualized table of files with a selection checkbox column.
 /// Returns a path to reveal in Explorer if the user clicked "Reveal".
 fn file_table(
@@ -539,8 +850,7 @@ fn render_groups(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for group in groups {
-                let all_selected =
-                    group.files.iter().all(|f| selected.contains_key(&f.path));
+                let all_selected = group.files.iter().all(|f| selected.contains_key(&f.path));
 
                 ui.horizontal(|ui| {
                     let mut checked = all_selected;
@@ -568,7 +878,7 @@ fn render_groups(
                     }
 
                     ui.monospace(human_size(group.total_size));
-                    ui.weak(format!("· {} files", group.files.len()));
+                    ui.weak(format!("· {} items in results", group.files.len()));
                 });
 
                 if expanded.contains(&group.key) {
